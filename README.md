@@ -61,6 +61,7 @@ The repo is organized into four top-level modules:
 | `convert_coco_to_yolo_seg.py` | Convert COCO annotations to YOLO format |
 | `visualize_predictions.py` | Visualizations of YOLO inference results |
 | `visualize_contour_skeleton.py` | Visualizations of contours and skeletons output from the pipeline |
+| `profiling/` | Optional post-pipeline body-profile analyses that read the `contour_skeleton_txt/*.txt` outputs: `plot_intensity_profile.py` (pixel intensity head-to-tail), `plot_curvature_profile.py` (curvature head-to-tail), and shared helpers in `profile_utils.py`. Run e.g. `python profiling/plot_curvature_profile.py --txt-dir ... --image-dir ... --output-dir ...` from `source_code/` |
 | `flatten_categories.py` | Merge all dataset categories into a single category |
 | `restore_categories.py` | Restore dataset categories from an automatic backup |
 | `requirements.txt` | Required dependencies for the full pipeline |

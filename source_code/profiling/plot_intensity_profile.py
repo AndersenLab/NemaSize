@@ -23,7 +23,7 @@ case is left for a future iteration.
 
 Usage
 -----
-    python plot_intensity_profile.py \
+    python profiling/plot_intensity_profile.py \
         --txt-path   path/to/contour_skeleton_txt/IMG_roi_0.txt \
         --image-dir  path/to/raw_images \
         --output-dir path/to/intensity_profile
@@ -31,7 +31,7 @@ Usage
 Batch mode (process every .txt file in a folder, e.g. all ROIs from one or
 more source images) — use ``--txt-dir`` instead of ``--txt-path``:
 
-    python plot_intensity_profile.py \
+    python profiling/plot_intensity_profile.py \
         --txt-dir    path/to/contour_skeleton_txt \
         --image-dir  path/to/raw_images \
         --output-dir path/to/intensity_profile
@@ -52,7 +52,7 @@ instead *measure* intensity from a second, pixel-aligned channel (e.g. GFP),
 add ``--intensity-image-path`` (single-file mode) or ``--intensity-image-dir``
 (batch mode):
 
-    python plot_intensity_profile.py \
+    python profiling/plot_intensity_profile.py \
         --txt-path              path/to/contour_skeleton_txt/IMG_roi_0.txt \
         --image-path             path/to/BF/IMG.TIF \
         --intensity-image-path   path/to/GFP/IMG_w1.TIF \
@@ -91,7 +91,6 @@ shaded red (instead of magenta) on the overlay image. Use
 """
 
 import argparse
-import re
 import sys
 import warnings
 from pathlib import Path
@@ -104,33 +103,24 @@ import numpy as np
 from scipy.spatial import cKDTree
 from tqdm import tqdm
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(_HERE))          # profile_utils
+sys.path.insert(0, str(_HERE.parent))   # visualize_contour_skeleton (source_code/)
 from visualize_contour_skeleton import (  # noqa: E402
     load_16bit_tif_as_8bit,
     parse_contour_skeleton_txt,
 )
-
-RAW_IMAGE_EXTENSIONS = (".tif", ".tiff", ".TIF", ".TIFF", ".png", ".jpg", ".jpeg")
+from profile_utils import (  # noqa: E402
+    image_stem_from_txt,
+    load_raw_image,
+    resample_polyline,
+    resolve_raw_image_path,
+)
 
 
 # ---------------------------------------------------------------------------
 # Geometry helpers
 # ---------------------------------------------------------------------------
-
-def resample_polyline(points: np.ndarray, n_points: int) -> np.ndarray:
-    """Resample an ordered ``(M, 2)`` (x, y) polyline to ``n_points`` positions
-    evenly spaced by cumulative arc length (endpoints included)."""
-    diffs = np.diff(points, axis=0)
-    seg_len = np.hypot(diffs[:, 0], diffs[:, 1])
-    cum = np.concatenate([[0.0], np.cumsum(seg_len)])
-    total = cum[-1]
-    if total <= 0:
-        raise ValueError("Degenerate skeleton: zero arc length.")
-    targets = np.linspace(0.0, total, n_points)
-    x = np.interp(targets, cum, points[:, 0])
-    y = np.interp(targets, cum, points[:, 1])
-    return np.stack([x, y], axis=1)
-
 
 def rasterize_mask(contours_px: list[np.ndarray], shape: tuple[int, int]) -> np.ndarray:
     """Fill one or more (x, y) pixel-space polygons into a boolean mask.
@@ -431,38 +421,6 @@ def render_segment_overlay(
 # I/O helpers
 # ---------------------------------------------------------------------------
 
-def _image_stem_from_txt(txt_path: Path) -> str:
-    """Strip the trailing ``_roi_<id>`` suffix from a contour/skeleton txt
-    filename's stem to recover its source image's stem."""
-    m = re.match(r"^(.+)_roi_\d+$", txt_path.stem)
-    return m.group(1) if m else txt_path.stem
-
-
-def resolve_raw_image_path(
-    txt_path: Path, image_dir: Path, channel_sub: tuple[str, str] | None = None,
-) -> Path:
-    """Find the raw image matching a ``..._roi_<id>.txt`` file's source image stem.
-
-    ``channel_sub`` is an optional ``(old, new)`` substring pair applied to the
-    resolved stem before searching ``image_dir`` — used to derive a second
-    channel's filename (e.g. a GFP image named with ``_w1`` where the
-    brightfield/mask image used ``_w2``) when the two channels live in
-    different folders but otherwise share a naming convention.
-    """
-    image_stem = _image_stem_from_txt(txt_path)
-    if channel_sub is not None:
-        old, new = channel_sub
-        image_stem = image_stem.replace(old, new)
-    for ext in RAW_IMAGE_EXTENSIONS:
-        candidate = image_dir / (image_stem + ext)
-        if candidate.exists():
-            return candidate
-    raise FileNotFoundError(
-        f"No raw image found for stem '{image_stem}' in {image_dir} "
-        f"(tried extensions {RAW_IMAGE_EXTENSIONS})"
-    )
-
-
 def find_neighbor_contours_px(txt_path: Path, w: int, h: int) -> list[np.ndarray]:
     """Full-image pixel-space contour polygon(s) for every *other* worm whose
     contour/skeleton txt file shares this one's source-image stem (i.e. other
@@ -470,7 +428,7 @@ def find_neighbor_contours_px(txt_path: Path, w: int, h: int) -> list[np.ndarray
     pixels from the local background band. Malformed sibling files are
     skipped with a warning rather than aborting this worm's analysis.
     """
-    image_stem = _image_stem_from_txt(txt_path)
+    image_stem = image_stem_from_txt(txt_path)
     neighbor_contours_px: list[np.ndarray] = []
     for sibling_path in sorted(txt_path.parent.glob(f"{image_stem}_roi_*.txt")):
         if sibling_path.resolve() == txt_path.resolve():
@@ -487,16 +445,6 @@ def find_neighbor_contours_px(txt_path: Path, w: int, h: int) -> list[np.ndarray
         for c in contours_norm:
             neighbor_contours_px.append(c * np.array([w, h]))
     return neighbor_contours_px
-
-
-def load_raw_image(image_path: Path) -> np.ndarray:
-    """Load the raw image preserving its native bit depth (e.g. uint16 TIFF)."""
-    img = cv2.imread(str(image_path), cv2.IMREAD_UNCHANGED)
-    if img is None:
-        raise FileNotFoundError(f"Cannot read image: {image_path}")
-    if img.ndim == 3:
-        img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    return img
 
 
 # ---------------------------------------------------------------------------
